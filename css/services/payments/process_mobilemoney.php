@@ -1,7 +1,8 @@
 <?php
 /**
- * Mobile Money Payment Processor for JAIH Donations
- * Integrates with Collecto API for MTN and Airtel Mobile Money payments
+ * Complete Mobile Money Payment Processor for JAIH Donations
+ * Handles the entire payment process with Collecto API for MTN and Airtel Mobile Money
+ * Returns JSON responses with success status, payment instructions, and transaction ID
  */
 
 header('Content-Type: application/json');
@@ -82,6 +83,21 @@ function callCollectoAPI($endpoint, $data, $apiKey) {
     ];
 }
 
+/**
+ * Check payment status using Collecto API
+ */
+function checkPaymentStatus($transactionId, $collectoEndpoint, $apiKey) {
+    $statusData = ['transactionId' => $transactionId];
+    return callCollectoAPI($collectoEndpoint . '/requestToPayStatus', $statusData, $apiKey);
+}
+
+/**
+ * Generate unique transaction reference
+ */
+function generateTransactionId($prefix = 'JAIH') {
+    return $prefix . '_' . date('YmdHis') . '_' . substr(uniqid(), -6);
+}
+
 try {
     $input = file_get_contents('php://input');
     $data = json_decode($input, true);
@@ -90,7 +106,7 @@ try {
         sendResponse(false, ['message' => 'Invalid JSON data']);
     }
     
-    $requiredFields = ['name', 'phone', 'network', 'amount', 'reference'];
+    $requiredFields = ['name', 'phone', 'network', 'amount'];
     foreach ($requiredFields as $field) {
         if (empty($data[$field])) {
             sendResponse(false, ['message' => "Missing required field: $field"]);
@@ -101,7 +117,9 @@ try {
     $phone = trim($data['phone']);
     $network = trim($data['network']);
     $amount = intval($data['amount']);
-    $reference = trim($data['reference']);
+    $reference = isset($data['reference']) && !empty(trim($data['reference'])) 
+        ? trim($data['reference']) 
+        : generateTransactionId();
     
     if (strlen($name) < 2) {
         sendResponse(false, ['message' => 'Name must be at least 2 characters long']);
@@ -130,21 +148,40 @@ try {
         'reference' => $reference
     ];
     
+    error_log('Initiating mobile money payment: ' . json_encode($collectoData));
+    
     $apiResponse = callCollectoAPI($collectoEndpoint . '/requestToPay', $collectoData, $collectoApiKey);
     
     if (!$apiResponse['success']) {
         error_log('Collecto API Error: ' . print_r($apiResponse, true));
         
         if ($apiResponse['httpCode'] === 401) {
-            sendResponse(false, ['message' => 'Payment service authentication failed']);
+            sendResponse(false, [
+                'message' => 'Payment service authentication failed',
+                'transactionId' => $reference,
+                'paymentInstructions' => null
+            ]);
         } elseif ($apiResponse['httpCode'] === 400) {
-            sendResponse(false, ['message' => 'Invalid payment request. Please check your details']);
+            $errorMessage = 'Invalid payment request. Please check your details';
+            if (isset($apiResponse['data']['message'])) {
+                $errorMessage = $apiResponse['data']['message'];
+            }
+            sendResponse(false, [
+                'message' => $errorMessage,
+                'transactionId' => $reference,
+                'paymentInstructions' => null
+            ]);
         } else {
-            sendResponse(false, ['message' => 'Payment service temporarily unavailable. Please try again later']);
+            sendResponse(false, [
+                'message' => 'Payment service temporarily unavailable. Please try again later',
+                'transactionId' => $reference,
+                'paymentInstructions' => null
+            ]);
         }
     }
     
     $collectoResponse = $apiResponse['data'];
+    error_log('Collecto API Success Response: ' . print_r($collectoResponse, true));
     
     $networkName = $network === 'MTN' ? 'MTN Mobile Money' : 'Airtel Money';
     $paymentInstructions = "Please complete your donation using $networkName:\n\n";
@@ -155,17 +192,34 @@ try {
     $paymentInstructions .= "Reference: $reference\n\n";
     $paymentInstructions .= "If you don't receive a prompt within 2 minutes, please try again or contact support.";
     
-    sendResponse(true, [
+    $responseData = [
+        'success' => true,
         'transactionId' => $reference,
         'paymentInstructions' => $paymentInstructions,
         'amount' => $amount,
         'phone' => $phone,
-        'network' => $network
-    ]);
+        'network' => $network,
+        'status' => 'initiated',
+        'timestamp' => date('Y-m-d H:i:s')
+    ];
+    
+    if (isset($collectoResponse['transactionId'])) {
+        $responseData['collectoTransactionId'] = $collectoResponse['transactionId'];
+    }
+    
+    if (isset($collectoResponse['status'])) {
+        $responseData['status'] = $collectoResponse['status'];
+    }
+    
+    sendResponse(true, $responseData);
     
 } catch (Exception $e) {
     error_log('Mobile Money Payment Error: ' . $e->getMessage());
     
-    sendResponse(false, ['message' => 'An unexpected error occurred. Please try again later']);
+    sendResponse(false, [
+        'message' => 'An unexpected error occurred. Please try again later',
+        'transactionId' => isset($reference) ? $reference : null,
+        'paymentInstructions' => null
+    ]);
 }
 ?>
